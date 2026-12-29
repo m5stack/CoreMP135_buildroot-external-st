@@ -1,0 +1,84 @@
+name: Build CoreMP135 Buildroot Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      rootfs_size:
+        description: "Rootfs size for BR2_TARGET_ROOTFS_EXT2_SIZE (e.g. 120M or 1024M). Leave empty to use the defconfig default."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coremp135-buildroot-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Buildroot sdcard image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          # The Buildroot tree (with toolchain, kernel and download cache) needs
+          # roughly 18 GB, while a fresh runner has less than 30 GB free.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            debianutils sed make binutils build-essential gcc g++ bash patch \
+            gzip bzip2 perl tar cpio unzip rsync file bc git cmake p7zip-full \
+            python3 python3-pip expect libssl-dev qemu-user-static wget
+          sudo apt-get clean
+
+      - name: Build Buildroot image
+        # The script must run from tools/: BR2_EXTERNAL=../../.. then resolves
+        # to the repository root.
+        working-directory: tools
+        env:
+          ROOTFS_SIZE_INPUT: ${{ inputs.rootfs_size }}
+        run: |
+          if [ -n "$ROOTFS_SIZE_INPUT" ]; then
+            if ! printf '%s' "$ROOTFS_SIZE_INPUT" | grep -Eq '^[0-9]+[KkMmGgTt]$'; then
+              echo "::error::Invalid rootfs_size '$ROOTFS_SIZE_INPUT' (expected e.g. 120M or 1024M)"
+              exit 1
+            fi
+            export ROOTFS_SIZE="$ROOTFS_SIZE_INPUT"
+          fi
+          bash ./creat_coremp135_buidlroot_image.sh
+
+      - name: Generate image checksum
+        working-directory: tools/build_coremp135_buidlroot/CoreMP135_buildroot/output/images
+        run: |
+          sha256sum sdcard.img > sdcard.img.sha256
+          cat sdcard.img.sha256
+          ls -lh sdcard.img
+
+      - name: Upload image to artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoreMP135-Buildroot-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            tools/build_coremp135_buidlroot/CoreMP135_buildroot/output/images/sdcard.img
+            tools/build_coremp135_buidlroot/CoreMP135_buildroot/output/images/sdcard.img.sha256
+          if-no-files-found: error
+          retention-days: 30

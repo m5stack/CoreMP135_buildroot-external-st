@@ -1,0 +1,87 @@
+name: Build CoreMP135 Debian 12 Image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coremp135-debian12-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Debian 12 sdcard image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          # This workflow builds the Buildroot image first and then assembles
+          # the Debian rootfs on top of it, so free as much space as possible.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            debianutils sed make binutils build-essential gcc g++ bash patch \
+            gzip bzip2 perl tar cpio unzip rsync file bc git cmake p7zip-full \
+            python3 python3-pip expect libssl-dev qemu-user-static wget \
+            binfmt-support xz-utils
+          sudo apt-get clean
+
+      - name: Enable armhf binfmt emulation
+        # The script runs the armhf dpkg inside a chroot through qemu-user-static.
+        run: |
+          sudo update-binfmts --enable qemu-arm || true
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+            echo "::error::qemu-arm binfmt_misc handler is not registered"
+            ls -la /proc/sys/fs/binfmt_misc || true
+            exit 1
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-arm
+          grep -q '^enabled' /proc/sys/fs/binfmt_misc/qemu-arm
+
+      - name: Build Debian 12 image
+        # The script must run from tools/: it calls the Buildroot script with
+        # ./creat_coremp135_buidlroot_image.sh and copies ../overlay_debian12.
+        working-directory: tools
+        run: bash ./creat_coremp135_debian12_image.sh
+
+      - name: Generate image checksum
+        working-directory: tools/build_coremp135_debian12
+        run: |
+          image="$(find . -maxdepth 1 -name 'M5_CoreMP135_debian12_*.img' -printf '%f\n' | head -n 1)"
+          if [ -z "$image" ]; then
+            echo "::error::Debian image not found"
+            exit 1
+          fi
+          sha256sum "$image" > "$image.sha256"
+          cat "$image.sha256"
+          ls -lh "$image"
+
+      - name: Upload image to artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoreMP135-Debian12-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            tools/build_coremp135_debian12/M5_CoreMP135_debian12_*.img
+            tools/build_coremp135_debian12/M5_CoreMP135_debian12_*.img.sha256
+          if-no-files-found: error
+          retention-days: 30
